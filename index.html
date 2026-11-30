@@ -7872,7 +7872,127 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
 
 </script>
 <script>
-/* Koala Royal – Duell über den claude.ai-Link (ohne eigenen Server).
+/* Koala Royal – Online-Duell ohne eigenen Server und ohne Konto.
+   Verbindung über öffentliche MQTT-Server (WebSocket), wie bei Inselreich. Funktioniert in jedem Netz
+   (WLAN, mobile Daten) und auf GitHub Pages. Bildet die „room“-Schnittstelle von claude.ai nach,
+   damit linkplay.js unverändert bleibt: room.presence(), room.onPeers(), room.join(name) -> r.presence/peers/onPeers/leave. */
+(function (root) {
+  'use strict';
+  const BROKERS = root.KR_BROKERS || ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+  const NS = 'koalaroyal/v1/';
+  const TE = new TextEncoder(), TD = new TextDecoder();
+  const rnd = (n) => Array.from({ length: n }, () => 'abcdefghijkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 32)]).join('');
+  const mstr = (s) => { const b = TE.encode(s); const o = new Uint8Array(2 + b.length); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; };
+  const cat = (parts) => { let n = 0; parts.forEach((p) => { n += p.length; }); const o = new Uint8Array(n); let i = 0; parts.forEach((p) => { o.set(p, i); i += p.length; }); return o; };
+  const pkt = (type, body) => { const lb = []; let x = body.length; do { let d = x % 128; x = Math.floor(x / 128); if (x > 0) d |= 128; lb.push(d); } while (x > 0); const o = new Uint8Array(1 + lb.length + body.length); o[0] = type; o.set(lb, 1); o.set(body, 1 + lb.length); return o; };
+
+  // ---------- eine MQTT-Verbindung ----------
+  function Mqtt(url, onMsg, onState) { Object.assign(this, { url, onMsg, onState, subs: new Set(), ok: false, pid: 1, buf: new Uint8Array(0), delay: 800, ws: null }); this.connect(); }
+  Mqtt.prototype.connect = function () {
+    let ws; try { ws = new WebSocket(this.url, ['mqtt']); } catch (e) { this.later(); return; }
+    ws.binaryType = 'arraybuffer'; this.ws = ws; this.buf = new Uint8Array(0);
+    const tmo = setTimeout(() => { if (this.ws === ws && !this.ok) try { ws.close(); } catch (e) { /* egal */ } }, 9000);
+    ws.onopen = () => { try { ws.send(pkt(0x10, cat([mstr('MQTT'), new Uint8Array([4, 2, 0, 45]), mstr('kr' + rnd(16))]))); } catch (e) { /* egal */ } };
+    ws.onmessage = (e) => { if (this.ws === ws) this.feed(new Uint8Array(e.data)); };
+    ws.onclose = ws.onerror = () => {
+      if (this.ws !== ws) return; clearTimeout(tmo); this.ws = null; clearInterval(this.pingT);
+      const was = this.ok; this.ok = false; if (was) this.onState(); this.later();
+    };
+  };
+  Mqtt.prototype.later = function () { clearTimeout(this.rt); this.rt = setTimeout(() => this.connect(), this.delay); this.delay = Math.min(this.delay * 1.7, 15000); };
+  Mqtt.prototype.raw = function (b) { try { if (this.ok && this.ws && this.ws.readyState === 1) { this.ws.send(b); return true; } } catch (e) { /* egal */ } return false; };
+  Mqtt.prototype.sendSub = function (t) { this.pid = this.pid % 65000 + 1; this.raw(pkt(0x82, cat([new Uint8Array([this.pid >> 8, this.pid & 255]), mstr(t), new Uint8Array([0])]))); };
+  Mqtt.prototype.sub = function (t) { this.subs.add(t); this.sendSub(t); };
+  Mqtt.prototype.unsub = function (t) { this.subs.delete(t); this.pid = this.pid % 65000 + 1; this.raw(pkt(0xA2, cat([new Uint8Array([this.pid >> 8, this.pid & 255]), mstr(t)]))); };
+  Mqtt.prototype.pub = function (t, payload) { return this.raw(pkt(0x30, cat([mstr(t), TE.encode(payload)]))); };
+  Mqtt.prototype.feed = function (chunk) {
+    let b = this.buf.length ? cat([this.buf, chunk]) : chunk;
+    for (;;) {
+      if (b.length < 2) break;
+      let len = 0, mul = 1, i = 1, d;
+      do { if (i >= b.length) { len = -1; break; } d = b[i++]; len += (d & 127) * mul; mul *= 128; } while (d & 128 && i < 5);
+      if (len < 0 || b.length < i + len) break;
+      const type = b[0] >> 4, flags = b[0] & 15, body = b.subarray(i, i + len);
+      b = b.subarray(i + len);
+      if (type === 2) {
+        if (body[1] === 0) { this.ok = true; this.delay = 800; this.subs.forEach((t) => this.sendSub(t)); clearInterval(this.pingT); this.pingT = setInterval(() => this.raw(new Uint8Array([0xC0, 0])), 20000); this.onState(); }
+        else try { this.ws.close(); } catch (e) { /* egal */ }
+      } else if (type === 3) {
+        const tl = (body[0] << 8) | body[1]; const topic = TD.decode(body.subarray(2, 2 + tl));
+        let p = 2 + tl; if ((flags >> 1) & 3) p += 2;
+        try { this.onMsg(topic, TD.decode(body.subarray(p))); } catch (e) { console.error(e); }
+      }
+    }
+    this.buf = b.length ? b.slice() : new Uint8Array(0);
+  };
+
+  // ---------- alle Server zusammen (doppelte Nachrichten werden aussortiert) ----------
+  const Hub = {
+    conns: [], h: new Map(), seen: new Map(), waiters: [], started: false,
+    start() { if (this.started) return; this.started = true; this.conns = BROKERS.map((u) => new Mqtt(u, (t, m) => this.onMsg(t, m), () => this.onState())); },
+    anyOk() { return this.conns.some((c) => c.ok); },
+    onState() { if (this.anyOk()) { const w = this.waiters; this.waiters = []; w.forEach((f) => f(true)); } },
+    ready(ms) { this.start(); if (this.anyOk()) return Promise.resolve(true); return new Promise((res) => { const f = (v) => { clearTimeout(t); res(v); }; const t = setTimeout(() => { this.waiters = this.waiters.filter((x) => x !== f); res(false); }, ms); this.waiters.push(f); }); },
+    onMsg(topic, s) {
+      let m; try { m = JSON.parse(s); } catch (e) { return; }
+      if (!m || !m._m) return;
+      if (this.seen.has(m._m)) return;
+      this.seen.set(m._m, Date.now());
+      if (this.seen.size > 4000) { const lim = Date.now() - 60000; this.seen.forEach((v, k) => { if (v < lim) this.seen.delete(k); }); }
+      const set = this.h.get(topic); if (set) set.forEach((f) => { try { f(m); } catch (e) { console.error(e); } });
+    },
+    sub(t, f) { let set = this.h.get(t); if (!set) { set = new Set(); this.h.set(t, set); this.conns.forEach((c) => c.sub(t)); } set.add(f); return () => { set.delete(f); if (!set.size && this.h.get(t) === set) { this.h.delete(t); this.conns.forEach((c) => c.unsub(t)); } }; },
+    pub(t, obj) { const s = JSON.stringify(Object.assign({ _m: rnd(12) }, obj)); let any = false; this.conns.forEach((c) => { if (c.pub(t, s)) any = true; }); return any; }
+  };
+
+  // ---------- Raum mit „Presence“: jeder teilt seinen Zustand, alle sehen alle ----------
+  const ME = 'p' + rnd(12);
+  function Room(name) {
+    this.topic = NS + 'r/' + name; this.mine = {}; this.others = new Map(); this.cbs = new Set(); this.left = false;
+    this.off = Hub.sub(this.topic, (m) => this.onMsg(m));
+    this.beat = setInterval(() => { this.send(true); this.prune(); }, 3000);
+    this.send(true);
+  }
+  Room.prototype.onMsg = function (m) {
+    if (!m.id || m.id === ME || this.left) return;
+    if (m.bye) { if (this.others.delete(m.id)) this.fire(); return; }
+    let o = this.others.get(m.id);
+    if (!o) { o = { id: m.id, presence: {}, seen: 0 }; this.others.set(m.id, o); if (!m.full) this.send(true); }
+    if (m.full) o.presence = m.p || {}; else Object.assign(o.presence, m.p || {});
+    for (const k in o.presence) if (o.presence[k] === null) delete o.presence[k];
+    o.seen = Date.now();
+    this.fire();
+  };
+  Room.prototype.prune = function () { const lim = Date.now() - 12000; let ch = false; this.others.forEach((o, k) => { if (o.seen < lim) { this.others.delete(k); ch = true; } }); if (ch) this.fire(); };
+  Room.prototype.peers = function () { return Array.from(this.others.values()).map((o) => ({ id: o.id, isMe: false, sameTab: false, presence: o.presence })); };
+  Room.prototype.fire = function () { const ch = { peers: this.peers() }; this.cbs.forEach((f) => { try { f(ch); } catch (e) { console.error(e); } }); };
+  Room.prototype.send = function (full, part) { if (this.left) return; Hub.pub(this.topic, full ? { id: ME, full: 1, p: this.mine } : { id: ME, p: part }); };
+  Room.prototype.presence = function (obj) {
+    Object.assign(this.mine, obj || {});
+    for (const k in this.mine) if (this.mine[k] === null) delete this.mine[k];
+    this.send(false, obj || {});
+    return Promise.resolve();
+  };
+  Room.prototype.onPeers = function (cb) { this.cbs.add(cb); setTimeout(() => { if (this.cbs.has(cb)) cb({ peers: this.peers() }); }, 0); return () => this.cbs.delete(cb); };
+  Room.prototype.leave = function () { if (this.left) return; Hub.pub(this.topic, { id: ME, bye: 1 }); this.left = true; clearInterval(this.beat); this.off(); this.cbs.clear(); };
+
+  const Relay = {
+    async open() {
+      const ok = await Hub.ready(10000);
+      if (!ok) return null;
+      const lobby = new Room('lobby');
+      lobby.join = async (name) => new Room(String(name).replace(/[^a-z0-9-]/gi, '').slice(0, 24));
+      addEventListener('pagehide', () => lobby.leave());
+      return lobby;
+    },
+    connected() { return Hub.anyOk(); }
+  };
+  root.KRRelay = Relay;
+})(window);
+
+</script>
+<script>
+/* Koala Royal – Online-Duell über den Link (ohne eigenen Server): auf claude.ai über „room“, sonst über relay.js.
    Der Gastgeber rechnet das Spiel, der Gast schickt nur seine Züge.
    Übertragung über die „room“-Funktion der veröffentlichten Seite (Presence, max. 4 KB). */
 (function () {
@@ -7925,9 +8045,12 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
   const Link = {
     room: null, ready: false, lobbyPeers: [], onChange: null, game: null,
     async init() {
-      if (!window.claude || typeof window.claude.use !== 'function') return;
+      // Auf claude.ai die eingebaute „room“-Funktion, sonst (z. B. GitHub Pages) der Online-Vermittler über MQTT
       try {
-        const room = await window.claude.use('room');
+        let room = null;
+        if (window.claude && typeof window.claude.use === 'function') { try { room = await window.claude.use('room'); } catch (e) { room = null; } }
+        if (room) this.via = 'claude';
+        else if (window.KRRelay) { this.connecting = true; if (this.onChange) this.onChange(); room = await window.KRRelay.open(); this.connecting = false; this.via = 'relay'; }
         if (!room) { this.unavailable = true; if (this.onChange) this.onChange(); return; }
         this.room = room; this.ready = true;
         room.onPeers((ch) => { this.lobbyPeers = ch.peers; if (this.onChange) this.onChange(); }, () => { this.ready = false; });
@@ -9370,18 +9493,18 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
     linkHtml() {
       if (!window.KRLink) return '';
       if (!KRLink.ready) {
-        if (window.claude && KRLink.unavailable) return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Duell über den Link</h3><p class="hint">Das Duell über den Link ist in dieser Version noch nicht freigeschaltet. Mit dem Server (start.bat) kannst du weiterhin unten gegen Freunde spielen.</p></section>';
-        if (window.claude) return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Duell über den Link</h3><p class="hint">Verbinde …</p></section>';
-        return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Duell über den Link</h3><p class="hint">Gegen Freunde ohne eigenen Server: Das geht in der veröffentlichten Version auf claude.ai. Öffne dort den Link zum Spiel. Deine Freunde brauchen eine Einladung zum Spiel in claude.ai.</p></section>';
+        if (KRLink.unavailable) return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Online-Duell</h3><p class="hint">Keine Verbindung zum Online-Vermittler. Prüfe die Internetverbindung und öffne „Zu zweit“ nochmal.</p><button class="btn ghost" id="bLinkRetry">Nochmal verbinden</button></section>';
+        return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Online-Duell</h3><p class="hint">Verbinde …</p></section>';
       }
       const games = KRLink.openGames().filter((g) => !g.isMe);
-      return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Duell über den Link</h3><p class="hint">Spiel gegen Freunde, die dieses Spiel gerade auf claude.ai offen haben. Freundschaftsspiel: alle Karten auf Level 5, keine Trophäen. Gerade hier: <b>' + KRLink.online() + '</b> andere.</p>' +
+      return '<section class="panel link-panel"><h3>' + I('m_link', '🔗') + ' Online-Duell</h3><p class="hint">Spiel gegen Freunde, die dieses Spiel gerade offen haben – egal wo. Erstelle ein Duell und schick deinem Freund den Code. Freundschaftsspiel: alle Karten auf Level 5, keine Trophäen. Gerade hier: <b>' + KRLink.online() + '</b> andere.</p>' +
         (games.length ? '<div class="link-games">' + games.map((g) => '<div class="lg"><span>⚔️ <b>' + esc(g.name) + '</b> wartet auf einen Gegner</span><button class="btn small pink" data-lj="' + g.code + '">Beitreten</button></div>').join('') + '</div>' : '') +
         '<button class="btn pink" id="bLinkHost">⚔️ Duell erstellen</button><div class="row"><input id="linkCode" maxlength="4" placeholder="Code (4 Zeichen)" autocapitalize="off"><button class="btn" id="bLinkJoin">Beitreten</button></div></section>';
     },
 
     bindLink() {
       if (!window.KRLink) return;
+      const rt = $('#bLinkRetry'); if (rt) rt.onclick = () => { KRLink.unavailable = false; KRLink.init(); this.show('online'); };
       KRLink.onChange = () => { if (this.screen === 'online' && !this.battle && !document.querySelector('.modal-wrap')) this.show('online'); };
       const h = $('#bLinkHost');
       if (h) h.onclick = async () => {
@@ -9426,7 +9549,8 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
       const srv = KRNet.available(), lnk = window.KRLink && KRLink.ready;
       let h = '<h2 class="title">' + I('m_duo', '👥') + ' Zu zweit spielen</h2>' +
         '<div class="duo-head"><div class="dh-me"><img src="' + avatarArt() + '" alt=""><span><b>' + esc(Store.profile.name) + '</b><small>Level ' + (Store.profile.level || 1) + ' · ' + ICON.trophy + ' ' + Store.profile.trophies + '</small></span></div>' +
-        '<div class="dh-st"><span class="chip ' + (srv ? 'ok' : '') + '">' + (srv ? '● Server verbunden' : '○ Kein Server') + '</span><span class="chip ' + (lnk ? 'ok' : '') + '">' + (lnk ? '● Link-Duell bereit' : '○ Link-Duell') + '</span></div></div>' + this.linkHtml();
+        '<div class="dh-st">' + (window.KR_SINGLE_FILE ? '' : '<span class="chip ' + (srv ? 'ok' : '') + '">' + (srv ? '● Server verbunden' : '○ Kein Server') + '</span>') + '<span class="chip ' + (lnk ? 'ok' : '') + '">' + (lnk ? '● Online bereit' : '○ Online …') + '</span></div></div>' + this.linkHtml();
+      if (window.KR_SINGLE_FILE) return h;
       if (!KRNet.available()) {
         return h + '<section class="panel"><h3>' + I('m_server', '') + ' Server nicht gestartet</h3><p>Für Online-Spiele muss das Spiel über den Koala-Royal-Server laufen. Starte auf deinem PC die Datei <b>start.bat</b> (Anleitung in <b>ANLEITUNG.md</b>) und öffne dann die angezeigte Adresse im Browser.</p><p class="hint">Im Modus „Allein spielen“ kannst du auch ohne Server spielen.</p></section>';
       }
