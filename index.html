@@ -2,7 +2,11 @@
 <html lang="de">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Koala Royal">
 <meta name="theme-color" content="#3d2a78">
 <title>Koala Royal</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🐨%3C/text%3E%3C/svg%3E">
@@ -1080,6 +1084,18 @@ html, body { background: #0b1c55; }
 body { background: var(--page-bg, none) center bottom / cover no-repeat, radial-gradient(circle at 50% 0%, #2f5bd8 0%, #15318a 55%, #0b1c55 100%); }
 #app { box-shadow: 0 0 0 1px rgba(216,184,103,0.35), 0 0 60px rgba(0,0,0,0.55); }
 
+
+/* Vollbild */
+.fs-btn { flex: none; width: 38px; height: 38px; padding: 8px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.08); color: #f2d78a; cursor: pointer; transition: transform 0.1s, background 0.15s; }
+.fs-btn:active { transform: scale(0.92); }
+.fs-btn svg { width: 100%; height: 100%; display: block; }
+.fs-auto { display: flex; align-items: center; gap: 8px; margin: 12px 0 4px; font-weight: 700; font-size: 14px; }
+.fs-auto input { width: 20px; height: 20px; flex: none; accent-color: #2f5bd8; box-shadow: none; }
+header.has-fs .cur { flex: 0 0 auto !important; }
+@media (max-width: 479px) { header.has-fs .cur span.pill.tro { display: none !important; } }
+@media (max-width: 380px) { .fs-btn { width: 32px; height: 32px; padding: 6px; } }
+:root:fullscreen, :root:-webkit-full-screen { background: #0b1c55; }
+header.top { padding-top: max(10px, env(safe-area-inset-top)); }
 </style>
 </head>
 <body>
@@ -7474,6 +7490,8 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
       raf = requestAnimationFrame(frame);
     };
     wrap.addEventListener('pointerdown', begin);
+    // Vollbild braucht einen echten Klick (nicht nur pointerdown), daher hier
+    wrap.addEventListener('click', (e) => { if (window.KRFull && !(e.target.closest && e.target.closest('.intro-skip'))) window.KRFull.auto(); }, { once: true });
     drawScene(0.8, 0); // Standbild hinter dem Start-Bildschirm
 
     // Filmisches Hintergrundbild (mit ChatGPT gestaltet), langsam heranzoomend („Ken Burns“)
@@ -8233,6 +8251,36 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
   const MI = (id) => I('mode_' + id, M.MODES[id] ? M.MODES[id].icon : '');
   const EMO = { '⚔️': 'm_battle', '🏆': 'ico_trophy', '👑': 'ico_crown_blue', '💧': 'ico_elixir', '🗺️': 'm_map', '🏅': 'm_laurel', '🌟': 'ico_star', '💎': 'ico_star', '⚡': 'spell_zap', '🦄': 'foal' };
   const EI = (e) => (EMO[e] && I(EMO[e], e)) || e;
+  // ---------- Vollbildmodus (ändert nichts am Spielstand, lädt die Seite nicht neu) ----------
+  const FS_IN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+  const FS_OUT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>';
+  const FS = {
+    supported() { return !!(document.fullscreenEnabled || document.webkitFullscreenEnabled); },
+    standalone() { return !!(navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches)); },
+    active() { return !!(document.fullscreenElement || document.webkitFullscreenElement); },
+    autoOn() { try { return localStorage.getItem('kr_fs_auto') !== '0'; } catch (e) { return false; } },
+    setAuto(on) { try { localStorage.setItem('kr_fs_auto', on ? '1' : '0'); } catch (e) { /* egal */ } },
+    async enter() {
+      const el = document.documentElement;
+      await (el.requestFullscreen ? el.requestFullscreen({ navigationUI: 'hide' }) : el.webkitRequestFullscreen());
+      try { if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('portrait'); } catch (e) { /* am Computer nicht möglich, egal */ }
+    },
+    async toggle() {
+      try {
+        if (this.active()) await (document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen());
+        else await this.enter();
+      } catch (e) { toast('Vollbild ist hier nicht möglich.', 'err'); }
+    },
+    async auto() { if (!this.supported() || this.active() || this.standalone() || !this.autoOn()) return; try { await this.enter(); } catch (e) { /* egal */ } },
+    refresh() {
+      const on = FS.active();
+      document.querySelectorAll('.fs-btn').forEach((b) => { b.innerHTML = on ? FS_OUT : FS_IN; b.title = on ? 'Vollbild beenden' : 'Vollbild'; b.setAttribute('aria-label', b.title); });
+      document.querySelectorAll('[data-fs-text]').forEach((b) => { b.textContent = on ? 'Vollbild beenden' : 'Vollbild einschalten'; });
+    }
+  };
+  document.addEventListener('fullscreenchange', FS.refresh);
+  document.addEventListener('webkitfullscreenchange', FS.refresh);
+  window.KRFull = FS;
   const ICON = { gold: SPR('ico_gold') || '💰', gems: SPR('ico_star') || '🌟', trophy: SPR('ico_trophy') || '🏆' };
   const LEVEL_NAMES = { easy: 'Leicht', medium: 'Mittel', hard: 'Schwer' };
 
@@ -8710,9 +8758,9 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
       const p = Store.profile;
       const arena = Eco.currentArena(p);
       const prev = this.prevCur || { gold: p.gold, gems: p.gems, trophies: p.trophies, xp: null };
-      const header = '<header class="top">' +
+      const header = '<header class="top' + (FS.supported() ? ' has-fs' : '') + '">' +
         '<div class="who" id="who"><div class="ava"><img src="' + avatarArt() + '" alt=""><span class="lv">' + (p.level || 1) + '</span></div><div class="who-txt"><b>' + esc(p.name) + (Store.online ? ' <i class="on-dot" title="online"></i>' : '') + '</b>' + this.xpBar(p) + '</div></div>' +
-        '<div class="cur"><span class="pill tro"><i>' + ICON.trophy + '</i><b data-cur="trophies">' + prev.trophies + '</b></span><span class="pill gold"><i>' + ICON.gold + '</i><b data-cur="gold">' + prev.gold + '</b></span><span class="pill gem"><i>' + ICON.gems + '</i><b data-cur="gems">' + prev.gems + '</b></span></div></header>';
+        '<div class="cur"><span class="pill tro"><i>' + ICON.trophy + '</i><b data-cur="trophies">' + prev.trophies + '</b></span><span class="pill gold"><i>' + ICON.gold + '</i><b data-cur="gold">' + prev.gold + '</b></span><span class="pill gem"><i>' + ICON.gems + '</i><b data-cur="gems">' + prev.gems + '</b></span></div>' + (FS.supported() ? '<button class="fs-btn" id="bFull" title="Vollbild" aria-label="Vollbild">' + (FS.active() ? FS_OUT : FS_IN) + '</button>' : '') + '</header>';
       const navOn = (id) => screen === id || ((screen === 'solo' || screen === 'campaign') && id === 'home');
       const nav = '<nav class="bottom">' + [['shop', I('m_shop', '🛒'), 'Shop'], ['cards', I('m_cards', '🃏'), 'Karten'], ['home', I('m_battle', '⚔️'), 'Kampf'], ['online', I('m_duo', '👥'), 'Zu zweit'], ['settings', I('m_settings', '⚙️'), 'Optionen']]
         .map((n) => '<button data-nav="' + n[0] + '" class="' + (navOn(n[0]) ? 'on' : '') + (n[0] === 'home' ? ' mid' : '') + '"><span class="ni">' + n[1] + '</span><em>' + n[2] + '</em></button>').join('') + '</nav>';
@@ -8727,6 +8775,7 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
       this.root.innerHTML = '<div class="screen s-' + screen + '">' + header + '<main>' + body + '</main>' + nav + '</div>';
       this.root.querySelectorAll('[data-nav]').forEach((b) => b.onclick = () => { KRAudio.play('click'); this.show(b.dataset.nav); });
       this.animateCurrencies(prev);
+      const bfs = $('#bFull'); if (bfs) bfs.onclick = () => { KRAudio.play('click'); FS.toggle(); };
       const who = $('#who'); if (who) who.onclick = () => { KRAudio.play('click'); this.levelModal(); };
       const tips = {
         home: ['home', 'Neu auf der Startseite: Jeden Tag gibt es <b>3 Tagesaufgaben</b> und einen <b>Tagesbonus</b>. Vom 24. Dezember bis Silvester gibt es hier jeden Tag ein <b>Geschenk</b>.'],
@@ -9709,6 +9758,10 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
         ({ claude: '<p class="hint">🗣️ Der Koala spricht mit einer Claude-Stimme.</p>', none: '<p class="hint warn">🔇 Dieser Browser hat keine Sprachausgabe. Öffne das Spiel in <b>Chrome</b> (Android) oder <b>Safari</b> (iPhone), dann spricht der Koala.</p>', nogerman: '<p class="hint warn">Auf diesem Gerät ist keine deutsche Stimme installiert. Der Koala spricht deshalb mit einer anderen Stimme. Eine deutsche Stimme kannst du in den Handy-Einstellungen unter „Text-in-Sprache“ bzw. „Gesprochene Inhalte“ laden.</p>' }[KRAudio.voiceStatus()] || '<p class="hint">🗣️ Tipp fürs iPhone: Ist der Stummschalter an der Seite aktiv, bleibt die Stimme manchmal leise. Tippe einmal auf „Stimme testen“.</p>') +
         '</section>' +
         '<section class="panel"><h3>' + I('m_graphics', '🎨') + ' Grafik</h3><div class="seg" id="gfx">' + [['high', 'Hoch'], ['medium', 'Mittel'], ['low', 'Niedrig']].map((g) => '<button data-gfx="' + g[0] + '" class="' + (gfxNow === g[0] ? 'on' : '') + '">' + g[1] + '</button>').join('') + '</div><p class="hint">' + ({ high: 'Scharfe Grafik mit allen Effekten.', medium: 'Etwas weniger scharf, gleiche Effekte. Gut für die meisten Handys.', low: 'Für ältere Handys: weniger Schärfe und weniger Hintergrund-Animationen. Figuren und Spiel bleiben gleich.' })[gfxNow] + '</p></section>' +
+        '<section class="panel"><h3>Vollbild</h3>' + (FS.supported()
+          ? '<button class="btn" id="bFull2" data-fs-text>' + (FS.active() ? 'Vollbild beenden' : 'Vollbild einschalten') + '</button><label class="fs-auto"><input type="checkbox" id="fsAuto"' + (FS.autoOn() ? ' checked' : '') + '> Beim Antippen des Startbildschirms automatisch in den Vollbildmodus</label><p class="hint">Dein Spielstand bleibt dabei erhalten.</p>'
+          : FS.standalone() ? '<p class="hint">Das Spiel läuft schon als App im Vollbild.</p>'
+          : '<p class="hint">Dieser Browser erlaubt keinen Vollbildmodus (z. B. Safari auf dem iPhone). So geht es trotzdem: <b>Teilen → Zum Home-Bildschirm</b>. Wichtig: Die App vom Home-Bildschirm hat einen eigenen Speicher. Kopiere darum zuerst unter „Spielstand“ den <b>Speichercode</b> und gib ihn in der App unter „Code eingeben“ ein.</p>') + '</section>' +
         '<section class="panel"><h3>Profil</h3><p class="ava-title">Avatar</p>' + avatarPickerHtml() + '<label class="field">Name<input id="pname" maxlength="16" value="' + esc(p.name) + '"></label><button class="btn small" id="saveName">Speichern</button>' +
         '<p class="hint">Spiele: ' + p.stats.games + ' · Siege: ' + p.stats.wins + ' · 3-Kronen-Siege: ' + p.stats.threeCrowns + ' · Bestwert: ' + (p.maxTrophies || 0) + ' ' + ICON.trophy + '</p></section>' +
         this.saveHtml() +
@@ -9868,6 +9921,8 @@ window.KR_SPRITES = {"archer":{"src":"data:image/webp;base64,UklGRp5bAABXRUJQVlA
       this.root.querySelectorAll('[data-vol]').forEach((r) => r.oninput = () => KRAudio.setVolume(r.dataset.vol, +r.value));
       $('#mute').onclick = () => { KRAudio.toggleMute(); this.show('settings'); };
       $('#voiceTest').onclick = () => { KRAudio.unlockSpeech(); KRAudio.speak('Hallo! Ich bin der Koala-König. So klinge ich.', 'test.mp3'); };
+      const bf2 = $('#bFull2'); if (bf2) bf2.onclick = () => { KRAudio.play('click'); FS.toggle(); };
+      const fsa = $('#fsAuto'); if (fsa) fsa.onchange = () => { FS.setAuto(fsa.checked); toast(fsa.checked ? 'Startet künftig im Vollbild' : 'Startet künftig ohne Vollbild'); };
       this.bindAvatarPick(this.root.querySelector('main'));
       $('#saveName').onclick = async () => { await Store.do('setName', { name: $('#pname').value }); toast('Name gespeichert'); this.show('settings'); };
       this.bindSave();
